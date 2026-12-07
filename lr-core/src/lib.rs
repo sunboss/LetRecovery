@@ -7,6 +7,7 @@
 //! 后续计划收纳：镜像元数据类型 + XML 解析、wimlib FFI 封装等
 //! （见仓库 TESTING.md）。
 
+pub mod apply_capacity;
 pub mod backup_atomic_publish;
 pub mod backup_handoff;
 pub mod backup_image_catalog;
@@ -14,6 +15,7 @@ pub mod bl_passthrough;
 pub mod boot;
 pub mod boot_pca;
 pub mod bounded_failure_summary;
+pub mod branding;
 pub mod cached_artifact;
 pub mod command;
 pub mod custom_install;
@@ -36,6 +38,7 @@ pub mod image_meta;
 pub mod install_handoff;
 pub mod install_log_handoff;
 pub mod install_source_lock;
+pub mod install_stats;
 pub mod offline_appx;
 pub mod offline_international;
 pub mod offline_update_control;
@@ -61,6 +64,7 @@ pub mod storage_driver_match;
 pub mod traditional_chinese;
 pub mod unattend_account;
 pub mod unattend_command;
+pub mod update_manifest;
 pub mod wim_engine;
 pub mod wimgapi;
 pub mod wimlib;

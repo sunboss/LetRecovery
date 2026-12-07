@@ -97,6 +97,8 @@ pub enum InstallValidationError {
     ImageNotReady,
     MissingImageVolume,
     ImageOnTargetVolumeInPe,
+    ImageOnTargetVolume,
+    ProgramOnTargetVolume,
     UnsupportedImageArchitecture,
     MissingTargetPartition,
     UnstableTargetIdentity,
@@ -133,6 +135,12 @@ pub enum InstallValidationError {
 impl std::fmt::Display for InstallValidationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
+            Self::ImageOnTargetVolume => crate::tr!(
+                "系统镜像就在要安装的分区上，格式化时会被一起删除。请把镜像移到其它分区或 U 盘，或者换一个安装分区。"
+            ),
+            Self::ProgramOnTargetVolume => crate::tr!(
+                "LetRecovery 正在从要安装的分区上运行，这个分区会被格式化。请把 LetRecovery 移到其它分区后再运行。"
+            ),
             Self::MissingImage => crate::tr!("请选择系统镜像。"),
             Self::ImageNotReady => crate::tr!("系统镜像仍在读取，请稍候。"),
             Self::MissingImageVolume => crate::tr!("请选择要安装的镜像卷。"),
@@ -327,6 +335,27 @@ impl NativeInstallState {
                 .is_some_and(|(image, target)| image.eq_ignore_ascii_case(&target))
             {
                 return Err(InstallValidationError::ImageOnTargetVolumeInPe);
+            }
+        }
+        // 直接安装到非当前系统分区时会先格式化目标分区。镜像或正在运行的程序就在目标分区上时，
+        // 旧流程要走到“格式化目标”阶段才失败；现在在点击安装前说明原因。
+        if !self.is_pe_environment && !target.is_current_system {
+            let target_letter = lr_core::windows_storage::path_drive_letter(std::path::Path::new(
+                &target.partition,
+            ));
+            let on_target = |path: &std::path::Path| {
+                lr_core::windows_storage::path_drive_letter(path)
+                    .zip(target_letter)
+                    .is_some_and(|(left, right)| left.eq_ignore_ascii_case(&right))
+            };
+            if on_target(std::path::Path::new(&image_path))
+                || on_target(std::path::Path::new(&self.image_path))
+            {
+                return Err(InstallValidationError::ImageOnTargetVolume);
+            }
+            // 单元测试的可执行文件位置随运行机器变化（GitHub 的 Windows 机器在 D:），不能参与纯逻辑判断。
+            if !cfg!(test) && on_target(&crate::utils::path::get_exe_dir()) {
+                return Err(InstallValidationError::ProgramOnTargetVolume);
             }
         }
         // Only the exact volume extent is mandatory. Filter drivers (hardware-ID spoofers) can
@@ -736,6 +765,8 @@ impl StartInstallIntent {
             automatic_feedback_mode: crate::core::app_config::AppConfig::load()
                 .automatic_feedback_mode()
                 .to_owned(),
+            // Filled by the PE backend only after the selected WIM declares install-report-v1.
+            install_report: None,
             remove_shortcut_arrow: advanced.remove_shortcut_arrow,
             restore_classic_context_menu: advanced.restore_classic_context_menu,
             bypass_nro: advanced.bypass_nro,
@@ -903,11 +934,12 @@ mod tests {
     #[test]
     fn mounted_iso_backing_path_survives_state_to_intent_validation() {
         let mut state = base_state();
-        state.image_path = r"E:\sources\install.wim".into();
+        // 挂载盘符不能与测试目标分区 E: 相同：镜像就在要格式化的分区上会被提前拦下。
+        state.image_path = r"G:\sources\install.wim".into();
         state.image_backing_path = r"F:\images\windows.iso".into();
 
         let intent = state.start_intent().unwrap();
-        assert_eq!(intent.image_path, r"E:\sources\install.wim");
+        assert_eq!(intent.image_path, r"G:\sources\install.wim");
         assert_eq!(intent.image_backing_path, r"F:\images\windows.iso");
     }
 
@@ -924,12 +956,31 @@ mod tests {
     }
 
     #[test]
-    fn normal_windows_allows_image_on_target_volume_for_direct_install() {
+    fn normal_windows_rejects_image_on_target_volume_for_direct_install() {
+        // 直接安装会先格式化目标分区，镜像在这个分区上就会被一起删掉，所以点击安装前就要拦下。
         let mut state = base_state();
         state.is_pe_environment = false;
         state.image_path = r"C:\sources\install.wim".into();
         state.target.as_mut().unwrap().partition = "C:".into();
-        assert!(state.start_intent().is_ok());
+        assert_eq!(
+            state.start_intent().unwrap_err(),
+            InstallValidationError::ImageOnTargetVolume
+        );
+    }
+
+    #[test]
+    fn current_system_target_keeps_an_image_on_the_same_volume() {
+        // 重装当前系统走 PE，镜像先暂存到其它位置，不受“镜像在目标分区上”的直接安装限制。
+        let mut state = base_state();
+        state.is_pe_environment = false;
+        state.image_path = r"C:\sources\install.wim".into();
+        let target = state.target.as_mut().unwrap();
+        target.partition = "C:".into();
+        target.is_current_system = true;
+        assert_ne!(
+            state.start_intent().err(),
+            Some(InstallValidationError::ImageOnTargetVolume)
+        );
     }
 
     #[test]

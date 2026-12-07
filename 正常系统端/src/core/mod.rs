@@ -1,5 +1,6 @@
 pub mod advanced_options;
 pub mod app_config;
+pub mod app_update;
 mod appx_legacy_impl;
 pub mod automation_export;
 pub mod bcdedit;
@@ -24,6 +25,7 @@ pub mod hardware_inspector;
 mod image_verification_cache;
 pub mod image_verify;
 pub mod install_config;
+pub mod install_stats;
 pub mod iso;
 pub mod native_appx;
 pub(crate) mod native_appx_legacy;

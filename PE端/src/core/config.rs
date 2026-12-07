@@ -399,8 +399,7 @@ pub enum TaskAuthenticationProgress {
     Finalizing,
 }
 
-/// Install carries the full install configuration (including online image source fields);
-/// the size difference vs Backup/Expand is inherent to the config shapes.
+// 每个任务只构造一次并整体移动，安装配置较大也不影响；装箱只会让三个分支的用法不一致。
 #[allow(clippy::large_enum_variant)]
 pub enum AuthenticatedOperationConfig {
     Install(InstallConfig),
@@ -941,6 +940,8 @@ pub struct InstallConfig {
     pub auto_reboot: bool,
     /// Authenticated disposable-VM automation policy from the normal endpoint CLI.
     pub automation_shutdown_on_terminal: bool,
+    /// 匿名安装统计的成功上报凭据（关闭统计或旧版正常端时为空）。
+    pub install_report: Option<lr_core::install_stats::InstallTicket>,
     /// 在释放镜像前格式化目标分区。
     pub format_partition: bool,
     /// Preserve six local personal directories, then delete the old system tree without format.
@@ -2100,6 +2101,15 @@ impl ConfigFileManager {
                         config.driver_action_mode = DriverActionMode::from_u8(mode_value);
                     }
                     "AutoReboot" => config.auto_reboot = value.parse().unwrap_or(false),
+                    "InstallReport" => {
+                        // Optional statistics ticket: a malformed value only loses the
+                        // first-logon "succeeded" report and must not fail the installation.
+                        config.install_report =
+                            lr_core::install_stats::InstallTicket::from_config_value(value);
+                        if config.install_report.is_none() {
+                            log::warn!("[INSTALL STATS] 安装配置中的成功上报凭据格式不对，跳过首次登录后的成功上报（不影响安装）");
+                        }
+                    }
                     "AutomationShutdownOnTerminal" => {
                         config.automation_shutdown_on_terminal =
                             value.parse().with_context(|| {
@@ -2368,6 +2378,26 @@ mod tests {
         assert!(config.xp_source_arch.is_empty());
         assert!(!config.migrate_wifi);
         assert!(!config.source_image_verified);
+    }
+
+    #[test]
+    fn install_report_ticket_is_optional_and_never_blocks_the_install() {
+        let config = ConfigFileManager::deserialize_install_config(&format!(
+            "[Install]\r\nVolumeIndex=1\r\nInstallReport={}:{}\r\n",
+            "a".repeat(32),
+            "b".repeat(64)
+        ))
+        .unwrap();
+        let ticket = config.install_report.expect("a valid ticket must be kept");
+        assert_eq!(ticket.install_id, "a".repeat(32));
+        assert_eq!(ticket.token, "b".repeat(64));
+        for malformed in ["broken", "ABC:DEF", ":"] {
+            let config = ConfigFileManager::deserialize_install_config(&format!(
+                "[Install]\r\nVolumeIndex=1\r\nInstallReport={malformed}\r\n"
+            ))
+            .unwrap();
+            assert!(config.install_report.is_none());
+        }
     }
 
     #[test]

@@ -3,10 +3,10 @@
 //! Hardware values are presented as a responsive category/item/value report ListView;
 //! the page also retains a complete tab-separated representation for copying. The about page
 //! exposes the existing persisted language, logging, easy-mode, download-connection,
-//! image-engine preferences. Link and settings controls emit intents; this
-//! module never starts a browser or opens filesystem locations.
+//! image-engine and automatic update-check preferences. Link and settings controls emit
+//! intents; this module never starts a browser or opens filesystem locations.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -46,6 +46,7 @@ const ID_ABOUT_LOGGING: u16 = 5_252;
 const ID_ABOUT_WIM_ENGINE: u16 = 5_253;
 const ID_ABOUT_AUTOMATION_EXPORT: u16 = 5_254;
 const ID_ABOUT_AUTOMATIC_FEEDBACK: u16 = 5_261;
+const ID_ABOUT_UPDATE_CHECK: u16 = 5_263;
 const ID_ABOUT_DOWNLOAD_THREADS: u16 = 5_259;
 const DOWNLOAD_THREAD_OPTIONS: [u8; 3] = [8, 16, 32];
 // Unlike SS_LEFT (zero), this stock STATIC style never wraps a single-line settings label.  A
@@ -73,6 +74,7 @@ pub enum InfoIntent {
     ToggleLogging,
     ToggleAutomationExport,
     ToggleAutomaticFeedback,
+    ToggleUpdateCheck,
     SelectWimEngine,
     SelectDownloadThreads,
     OpenLogDirectory,
@@ -134,9 +136,13 @@ pub struct AboutLabels<'a> {
     pub easy_mode: &'a str,
     pub easy_mode_enabled: bool,
     pub easy_mode_available: bool,
+    pub mode: crate::core::app_config::UiMode,
     pub log_enabled: bool,
     pub automation_export_enabled: bool,
     pub automatic_feedback_enabled: bool,
+    /// This build ships the updater and the program does not run in WinPE.
+    pub update_check_available: bool,
+    pub update_check_enabled: bool,
     pub wim_engine: u8,
     pub download_threads: u8,
 }
@@ -827,9 +833,11 @@ pub struct AboutPage {
     pub language: HWND,
     pub refresh_languages: HWND,
     pub easy_mode: HWND,
+    pub mode_label: HWND,
     pub logging: HWND,
     pub automation_export: HWND,
     pub automatic_feedback: HWND,
+    pub update_check: HWND,
     pub wim_engine_label: HWND,
     pub wim_engine: HWND,
     pub download_threads_label: HWND,
@@ -838,6 +846,8 @@ pub struct AboutPage {
     pub credits: HWND,
     pub link_buttons: [HWND; 3],
     pub action_buttons: [HWND; 1],
+    advanced: Cell<bool>,
+    update_check_available: bool,
     font: HFONT,
     languages: RefCell<Vec<crate::utils::i18n::LanguageInfo>>,
 }
@@ -879,39 +889,32 @@ impl AboutPage {
             CBS_DROPDOWNLIST | WS_TABSTOP.0 as i32,
             ID_ABOUT_LANGUAGE,
         )?;
-        let refresh_languages = child(
+        // 语言列表在启动和切换语言时自动刷新，不再单独提供“刷新”按钮。
+        let refresh_languages = HWND::default();
+        let _ = (labels.easy_mode, labels.easy_mode_enabled);
+        let mode_label = child(
             parent,
-            w!("BUTTON"),
-            &crate::tr!("刷新"),
-            BS_OWNERDRAW | WS_TABSTOP.0 as i32,
-            ID_ABOUT_REFRESH_LANGUAGES,
+            w!("STATIC"),
+            &crate::tr!("使用模式:"),
+            SS_LEFTNOWORDWRAP_STYLE,
+            5_262,
         )?;
+        // 原来的“启用小白模式”勾选框改为三档使用模式：小白 / 正常 / 高级。
         let easy_mode = child(
             parent,
-            w!("BUTTON"),
-            labels.easy_mode,
-            BS_AUTOCHECKBOX | WS_TABSTOP.0 as i32,
+            w!("COMBOBOX"),
+            "",
+            CBS_DROPDOWNLIST | WS_TABSTOP.0 as i32,
             ID_ABOUT_EASY_MODE,
         )?;
-        let _ = SendMessageW(
-            easy_mode,
-            0x00F1,
-            WPARAM(usize::from(labels.easy_mode_enabled)),
-            LPARAM(0),
-        );
+        fill_mode_combo(easy_mode, labels.mode);
         let _ = EnableWindow(easy_mode, labels.easy_mode_available);
-        let logging = child(
-            parent,
-            w!("BUTTON"),
-            &crate::tr!("启用日志记录"),
-            BS_AUTOCHECKBOX | WS_TABSTOP.0 as i32,
-            ID_ABOUT_LOGGING,
-        )?;
-        set_checked(logging, labels.log_enabled);
+        // 日志始终开启（排查问题必需），不再提供开关。
+        let logging = HWND::default();
         let automation_export = child(
             parent,
             w!("BUTTON"),
-            &crate::tr!("显示自动化配置导出（高级）"),
+            &crate::tr!("显示“导出自动化配置”按钮"),
             BS_AUTOCHECKBOX | WS_TABSTOP.0 as i32,
             ID_ABOUT_AUTOMATION_EXPORT,
         )?;
@@ -919,11 +922,19 @@ impl AboutPage {
         let automatic_feedback = child(
             parent,
             w!("BUTTON"),
-            &crate::tr!("自动反馈错误日志"),
+            &crate::tr!("发送匿名统计"),
             BS_AUTOCHECKBOX | WS_TABSTOP.0 as i32,
             ID_ABOUT_AUTOMATIC_FEEDBACK,
         )?;
         set_checked(automatic_feedback, labels.automatic_feedback_enabled);
+        let update_check = child(
+            parent,
+            w!("BUTTON"),
+            &crate::tr!("自动检查更新"),
+            BS_AUTOCHECKBOX | WS_TABSTOP.0 as i32,
+            ID_ABOUT_UPDATE_CHECK,
+        )?;
+        set_checked(update_check, labels.update_check_enabled);
         let wim_engine_label = child(
             parent,
             w!("STATIC"),
@@ -978,7 +989,7 @@ impl AboutPage {
         let settings_help = child(
             parent,
             w!("STATIC"),
-            &crate::tr!("小白模式提供简化的系统重装界面；日志开关在下次启动时完全生效。\r\n自动化导出会在安装和备份页显示生成按钮。"),
+            &crate::tr!("错误报告只包含出错原因和电脑环境；安装统计只有版本号和安装方式。都不包含你的文件、账户和密码。"),
             0,
             5_257,
         )?;
@@ -1017,6 +1028,13 @@ impl AboutPage {
             labels.log_enabled,
         );
 
+        for (control, (name, _)) in link_buttons
+            .into_iter()
+            .zip(lr_core::branding::promotions())
+        {
+            set_text(control, &name);
+        }
+
         let page = Self {
             product_name,
             version_label,
@@ -1026,9 +1044,11 @@ impl AboutPage {
             language,
             refresh_languages,
             easy_mode,
+            mode_label,
             logging,
             automation_export,
             automatic_feedback,
+            update_check,
             wim_engine_label,
             wim_engine,
             download_threads_label,
@@ -1037,6 +1057,8 @@ impl AboutPage {
             credits,
             link_buttons,
             action_buttons,
+            advanced: Cell::new(labels.mode == crate::core::app_config::UiMode::Advanced),
+            update_check_available: labels.update_check_available,
             font,
             languages: RefCell::new(Vec::new()),
         };
@@ -1053,6 +1075,7 @@ impl AboutPage {
             ID_ABOUT_LOGGING => return Some(InfoIntent::ToggleLogging),
             ID_ABOUT_AUTOMATION_EXPORT => return Some(InfoIntent::ToggleAutomationExport),
             ID_ABOUT_AUTOMATIC_FEEDBACK => return Some(InfoIntent::ToggleAutomaticFeedback),
+            ID_ABOUT_UPDATE_CHECK => return Some(InfoIntent::ToggleUpdateCheck),
             ID_ABOUT_WIM_ENGINE => return Some(InfoIntent::SelectWimEngine),
             ID_ABOUT_DOWNLOAD_THREADS => return Some(InfoIntent::SelectDownloadThreads),
             _ => {}
@@ -1069,8 +1092,12 @@ impl AboutPage {
         AboutLink::ALL.get(index).copied().map(InfoIntent::OpenLink)
     }
 
+    pub unsafe fn selected_mode(&self) -> crate::core::app_config::UiMode {
+        mode_from_index(SendMessageW(self.easy_mode, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0)
+    }
+
     pub unsafe fn easy_mode_enabled(&self) -> bool {
-        is_checked(self.easy_mode)
+        self.selected_mode() == crate::core::app_config::UiMode::Beginner
     }
 
     pub unsafe fn logging_enabled(&self) -> bool {
@@ -1092,6 +1119,14 @@ impl AboutPage {
         set_checked(self.automatic_feedback, enabled);
     }
 
+    pub unsafe fn update_check_enabled(&self) -> bool {
+        is_checked(self.update_check)
+    }
+
+    pub unsafe fn set_update_check_enabled(&self, enabled: bool) {
+        set_checked(self.update_check, enabled);
+    }
+
     pub unsafe fn set_logging_enabled(&self, enabled: bool) {
         set_checked(self.logging, enabled);
         let _ = EnableWindow(
@@ -1100,9 +1135,18 @@ impl AboutPage {
         );
     }
 
-    pub unsafe fn set_easy_mode_state(&self, enabled: bool, available: bool) {
-        set_checked(self.easy_mode, enabled);
+    /// 同步使用模式下拉框。高级设置（WIM 引擎、下载线程、自动化导出）只在高级模式下显示；
+    /// 调用方随后重新布局并刷新页面可见性。
+    pub unsafe fn set_mode_state(&self, mode: crate::core::app_config::UiMode, available: bool) {
+        let _ = SendMessageW(
+            self.easy_mode,
+            CB_SETCURSEL,
+            WPARAM(mode_index(mode)),
+            LPARAM(0),
+        );
         let _ = EnableWindow(self.easy_mode, available);
+        self.advanced
+            .set(mode == crate::core::app_config::UiMode::Advanced);
     }
 
     pub unsafe fn selected_wim_engine(&self) -> u8 {
@@ -1153,13 +1197,14 @@ impl AboutPage {
         set_text(self.description, &crate::build_info::description());
         set_text(self.language_label, &crate::tr!("界面语言:"));
         set_text(self.refresh_languages, &crate::tr!("刷新"));
-        set_text(self.easy_mode, &crate::tr!("启用小白模式"));
+        set_text(self.mode_label, &crate::tr!("使用模式:"));
         set_text(self.logging, &crate::tr!("启用日志记录"));
         set_text(
             self.automation_export,
-            &crate::tr!("显示自动化配置导出（高级）"),
+            &crate::tr!("显示“导出自动化配置”按钮"),
         );
-        set_text(self.automatic_feedback, &crate::tr!("自动反馈错误日志"));
+        set_text(self.automatic_feedback, &crate::tr!("发送匿名统计"));
+        set_text(self.update_check, &crate::tr!("自动检查更新"));
         set_text(self.wim_engine_label, &crate::tr!("WIM 引擎:"));
         set_text(self.download_threads_label, &crate::tr!("下载线程:"));
         set_text(
@@ -1175,10 +1220,17 @@ impl AboutPage {
         let link_labels = [
             crate::tr!("项目主页"),
             crate::tr!("问题反馈"),
-            crate::tr!("开源许可"),
+            crate::tr!("许可协议"),
         ];
         for (control, label) in self.link_buttons.into_iter().zip(link_labels) {
             set_text(control, &label);
+        }
+        for (control, (name, _)) in self
+            .link_buttons
+            .into_iter()
+            .zip(lr_core::branding::promotions())
+        {
+            set_text(control, &name);
         }
         for (control, action) in self.action_buttons.into_iter().zip(AboutAction::ALL) {
             set_text(control, &action.label());
@@ -1193,7 +1245,9 @@ impl AboutPage {
             WPARAM(selected_engine as usize),
             LPARAM(0),
         );
-        self.set_easy_mode_state(self.easy_mode_enabled(), easy_mode_available);
+        let mode = self.selected_mode();
+        fill_mode_combo(self.easy_mode, mode);
+        self.set_mode_state(mode, easy_mode_available);
         self.refresh_language_choices();
     }
 
@@ -1203,59 +1257,7 @@ impl AboutPage {
         let gap = s(8);
         let metrics = LayoutMetrics::for_dpi(dpi);
         let field_height = metrics.field_height;
-        let row_height = s(30);
-        let widest_button = self
-            .link_buttons
-            .iter()
-            .chain(self.action_buttons.iter())
-            .map(|button| crate::native_ui::layout::control_text_width(*button))
-            .max()
-            .unwrap_or(0);
-        let button_layout = about_button_layout(width, dpi, widest_button);
-
-        let _ = MoveWindow(
-            self.product_name,
-            rect.x,
-            rect.y,
-            width,
-            s(28).min(rect.height.max(0)),
-            false,
-        );
-        let version_y = rect.y + s(36);
-        let version_label_width = s(72).min(width / 3);
-        let _ = MoveWindow(
-            self.version_label,
-            rect.x,
-            version_y + s(4),
-            version_label_width,
-            s(22),
-            false,
-        );
-        let _ = MoveWindow(
-            self.version,
-            rect.x + version_label_width,
-            version_y,
-            (width - version_label_width).max(0),
-            s(28),
-            false,
-        );
-
-        let description_y = version_y + s(38);
-        // The description is a single short sentence. Giving it all spare vertical space
-        // pushes every setting and the credits into the status bar on ordinary window sizes.
-        // Keep the page as a compact top-down flow; the remaining controls still wrap by width.
-        let description_height = s(28);
-        let _ = MoveWindow(
-            self.description,
-            rect.x,
-            description_y,
-            width,
-            description_height,
-            false,
-        );
-
         let settings_x = rect.x;
-        let language_y = description_y + description_height + gap;
         let label_width = settings_label_width(
             &[
                 measure_text(
@@ -1283,16 +1285,123 @@ impl AboutPage {
             width,
             dpi,
         );
-        let refresh_width =
-            crate::native_ui::layout::fitted_button_width(self.refresh_languages, dpi, s(76))
-                .min(width / 3);
-        // Keep the selector close to its actual longest item instead of stretching it
-        // across the page. The remaining space is intentionally left after Refresh.
-        let language_width = (width - label_width - refresh_width - gap)
-            .min(s(280))
-            .max(0);
+        // 界面语言和使用模式上下两行排列，共用同一列标签宽度，避免右侧大片留白。
+        let label_width = label_width.max(
+            measure_text(self.mode_label, self.font, &crate::tr!("使用模式:"), None).width + s(8),
+        );
+        // Every drop-down list is exactly as wide as its own longest item in the current font
+        // and DPI (plus the closed-field text inset and the arrow), so short choices such as
+        // "简体中文" no longer sit in a mostly empty field.
+        let field_space = (width - label_width).max(0);
+        let language_width = fitted_combo_width(self.language, self.font, dpi, field_space);
+        let mode_label_width = label_width;
+        let mode_x = settings_x;
+        let mode_width = fitted_combo_width(self.easy_mode, self.font, dpi, field_space);
         let language_closed_height = combo_closed_height(self.language, field_height);
         let language_row_height = language_closed_height.max(field_height);
+        let half = (width - gap) / 2;
+        // Two check boxes per row when every caption fits half the width; otherwise one per row.
+        let advanced = self.advanced.get();
+        let mut check_boxes: Vec<HWND> = Vec::new();
+        if lr_core::branding::feature::AUTOMATIC_FEEDBACK
+            || lr_core::branding::feature::INSTALL_STATS
+        {
+            check_boxes.push(self.automatic_feedback);
+        }
+        if self.update_check_available {
+            check_boxes.push(self.update_check);
+        }
+        if advanced && lr_core::branding::feature::AUTOMATION_EXPORT {
+            check_boxes.push(self.automation_export);
+        }
+        let widest = check_boxes
+            .iter()
+            .map(|check| crate::native_ui::layout::control_text_width(*check) + s(24))
+            .max()
+            .unwrap_or(0);
+        let per_row = if widest <= half { 2 } else { 1 };
+        let check_width = if per_row == 2 { half } else { width };
+        let check_rows = (check_boxes.len() as i32 + per_row - 1) / per_row;
+        let engine_width = fitted_combo_width(self.wim_engine, self.font, dpi, field_space);
+        let engine_closed_height = combo_closed_height(self.wim_engine, field_height);
+        let engine_row_height = if advanced {
+            engine_closed_height.max(field_height)
+        } else {
+            0
+        };
+        let download_threads_width =
+            fitted_combo_width(self.download_threads, self.font, dpi, field_space);
+        let threads_closed_height = combo_closed_height(self.download_threads, field_height);
+        let threads_row_height = if advanced {
+            threads_closed_height.max(field_height)
+        } else {
+            0
+        };
+        // 关于页底部不再放项目主页等按钮；商业定制版在这里显示推广软件（最多 3 个）。
+        let buttons: Vec<HWND> = self
+            .link_buttons
+            .iter()
+            .copied()
+            .take(lr_core::branding::promotions().len())
+            .collect();
+        let caption_widths: Vec<i32> = buttons
+            .iter()
+            .map(|button| crate::native_ui::layout::control_text_width(*button))
+            .collect();
+        let flow = about_flow_layout(&AboutFlowInput {
+            available_height: rect.height.max(0),
+            width,
+            dpi,
+            language_row_height: language_row_height * 2 + gap,
+            check_rows,
+            engine_row_height,
+            threads_row_height,
+            // 说明文字已移除，不再占位。
+            help_text_height: 0,
+            credits_text_height: crate::native_ui::layout::control_wrapped_height(
+                self.credits,
+                width,
+            ),
+            button_caption_widths: &caption_widths,
+        });
+
+        let _ = MoveWindow(
+            self.product_name,
+            rect.x,
+            rect.y,
+            width,
+            s(28).min(rect.height.max(0)),
+            false,
+        );
+        let version_y = rect.y + flow.version_y;
+        let version_label_width = s(72).min(width / 3);
+        let _ = MoveWindow(
+            self.version_label,
+            rect.x,
+            version_y + s(4),
+            version_label_width,
+            s(22),
+            false,
+        );
+        let _ = MoveWindow(
+            self.version,
+            rect.x + version_label_width,
+            version_y,
+            (width - version_label_width).max(0),
+            s(28),
+            false,
+        );
+        // The description is a single short sentence; only the last compaction step hides it.
+        let _ = MoveWindow(
+            self.description,
+            rect.x,
+            rect.y + flow.description_y,
+            width,
+            flow.description_height,
+            false,
+        );
+
+        let language_y = rect.y + flow.language_y;
         let _ = MoveWindow(
             self.language_label,
             settings_x,
@@ -1309,47 +1418,36 @@ impl AboutPage {
             s(220),
             false,
         );
+        let mode_y = language_y + language_row_height + gap;
         let _ = MoveWindow(
-            self.refresh_languages,
-            settings_x + label_width + language_width + gap,
-            centered_control_y_ceil(language_y, language_row_height, language_closed_height),
-            refresh_width,
-            language_closed_height,
+            self.mode_label,
+            mode_x,
+            centered_control_y_ceil(mode_y, language_row_height, metrics.label_height),
+            mode_label_width,
+            metrics.label_height,
             false,
         );
-        let easy_y = language_y + language_row_height + gap;
-        let half = (width - gap) / 2;
-        // Two check boxes per row when every caption fits half the width; otherwise one per row.
-        let check_boxes = [
+        let _ = MoveWindow(
             self.easy_mode,
-            self.logging,
-            self.automation_export,
-            self.automatic_feedback,
-        ];
-        let widest = check_boxes
-            .iter()
-            .map(|check| crate::native_ui::layout::control_text_width(*check) + s(24))
-            .max()
-            .unwrap_or(0);
-        let per_row = if widest <= half { 2 } else { 1 };
-        let check_width = if per_row == 2 { half } else { width };
+            mode_x + mode_label_width,
+            centered_control_y_ceil(mode_y, language_row_height, language_closed_height),
+            mode_width,
+            s(220),
+            false,
+        );
         for (index, check) in check_boxes.into_iter().enumerate() {
             let column = index as i32 % per_row;
             let row = index as i32 / per_row;
             let _ = MoveWindow(
                 check,
                 settings_x + column * (half + gap),
-                easy_y + row * (s(26) + gap),
+                rect.y + flow.check_y + row * flow.check_step,
                 check_width,
                 s(26),
                 false,
             );
         }
-        let rows = (check_boxes.len() as i32 + per_row - 1) / per_row;
-        let engine_y = easy_y + rows * (s(26) + gap);
-        let engine_width = (width - label_width).min(s(280)).max(0);
-        let engine_closed_height = combo_closed_height(self.wim_engine, field_height);
-        let engine_row_height = engine_closed_height.max(field_height);
+        let engine_y = rect.y + flow.engine_y;
         let _ = MoveWindow(
             self.wim_engine_label,
             settings_x,
@@ -1366,10 +1464,7 @@ impl AboutPage {
             s(220),
             false,
         );
-        let download_threads_y = engine_y + engine_row_height + gap;
-        let download_threads_width = s(88).min((width - label_width).max(0));
-        let threads_closed_height = combo_closed_height(self.download_threads, field_height);
-        let threads_row_height = threads_closed_height.max(field_height);
+        let download_threads_y = rect.y + flow.threads_y;
         let _ = MoveWindow(
             self.download_threads_label,
             settings_x,
@@ -1390,61 +1485,70 @@ impl AboutPage {
             s(300),
             false,
         );
-        let help_y = download_threads_y + threads_row_height + gap;
-        let help_height =
-            crate::native_ui::layout::control_wrapped_height(self.settings_help, width).max(s(48));
         let _ = MoveWindow(
             self.settings_help,
             settings_x,
-            help_y,
+            rect.y + flow.help_y,
             width,
-            help_height,
+            flow.help_height,
             false,
         );
-        let credits_y = help_y + help_height + gap;
-        let credits_height =
-            crate::native_ui::layout::control_wrapped_height(self.credits, width).max(s(44));
         let _ = MoveWindow(
             self.credits,
             settings_x,
-            credits_y,
+            rect.y + flow.credits_y,
             width,
-            credits_height,
+            flow.credits_height,
             false,
         );
-        let buttons_y = credits_y + credits_height + gap;
-        for index in 0..3 {
-            let column = index as i32 % button_layout.columns;
-            let row = index as i32 / button_layout.columns;
+        for (button, placement) in buttons.iter().zip(&flow.buttons) {
             let _ = MoveWindow(
-                self.link_buttons[index],
-                rect.x + column * (button_layout.button_width + gap),
-                buttons_y + row * (row_height + gap),
-                button_layout.button_width,
-                row_height,
-                false,
-            );
-        }
-
-        for (index, button) in self.action_buttons.iter().copied().enumerate() {
-            let unified_index = 3 + index as i32;
-            let column = unified_index % button_layout.columns;
-            let row = unified_index / button_layout.columns;
-            let _ = MoveWindow(
-                button,
-                rect.x + column * (button_layout.button_width + gap),
-                buttons_y + row * (row_height + gap),
-                button_layout.button_width,
-                row_height,
+                *button,
+                rect.x + placement.x,
+                rect.y + placement.y,
+                placement.width,
+                flow.button_height,
                 false,
             );
         }
     }
 
     pub unsafe fn show(&self, visible: bool) {
-        let command = if visible { SW_SHOW } else { SW_HIDE };
+        let advanced = self.advanced.get();
+        let advanced_only = [
+            self.automation_export,
+            self.wim_engine_label,
+            self.wim_engine,
+            self.download_threads_label,
+            self.download_threads,
+        ];
         for hwnd in self.controls() {
-            let _ = ShowWindow(hwnd, command);
+            let shown = visible
+                && hwnd != self.settings_help
+                && (advanced || !advanced_only.contains(&hwnd))
+                && (hwnd != self.automation_export
+                    || lr_core::branding::feature::AUTOMATION_EXPORT)
+                && (hwnd != self.automatic_feedback
+                    || lr_core::branding::feature::AUTOMATIC_FEEDBACK
+                    || lr_core::branding::feature::INSTALL_STATS)
+                && (hwnd != self.update_check || self.update_check_available);
+            let _ = ShowWindow(hwnd, if shown { SW_SHOW } else { SW_HIDE });
+        }
+        // 说明文字和底部按钮已移除：控件仍保留以兼容原有消息处理，但始终隐藏。
+        let _ = ShowWindow(self.settings_help, SW_HIDE);
+        let promoted = lr_core::branding::promotions().len();
+        for (index, hwnd) in self.link_buttons.iter().enumerate() {
+            let _ = ShowWindow(
+                *hwnd,
+                if visible && index < promoted {
+                    SW_SHOW
+                } else {
+                    SW_HIDE
+                },
+            );
+        }
+        for hwnd in self.action_buttons.iter() {
+            let _ = ShowWindow(*hwnd, SW_HIDE);
         }
     }
 
@@ -1462,15 +1566,18 @@ impl AboutPage {
 
     pub unsafe fn apply_theme(&self, palette: Palette) {
         for control in [
-            self.easy_mode,
-            self.logging,
             self.automation_export,
             self.automatic_feedback,
-            self.refresh_languages,
+            self.update_check,
         ] {
             apply_control_theme(control, palette, NativeControlKind::General);
         }
-        for control in [self.language, self.wim_engine, self.download_threads] {
+        for control in [
+            self.language,
+            self.easy_mode,
+            self.wim_engine,
+            self.download_threads,
+        ] {
             apply_control_theme(control, palette, NativeControlKind::Field);
         }
         for control in self
@@ -1491,11 +1598,11 @@ impl AboutPage {
             self.description,
             self.language_label,
             self.language,
-            self.refresh_languages,
+            self.mode_label,
             self.easy_mode,
-            self.logging,
             self.automation_export,
             self.automatic_feedback,
+            self.update_check,
             self.wim_engine_label,
             self.wim_engine,
             self.download_threads_label,
@@ -1527,6 +1634,36 @@ unsafe fn add_combo_item(combo: HWND, text: &str) {
     );
 }
 
+fn mode_index(mode: crate::core::app_config::UiMode) -> usize {
+    use crate::core::app_config::UiMode;
+    let offset = usize::from(lr_core::branding::feature::EASY_MODE);
+    match mode {
+        UiMode::Beginner => 0,
+        UiMode::Normal => offset,
+        UiMode::Advanced => offset + 1,
+    }
+}
+
+fn mode_from_index(index: isize) -> crate::core::app_config::UiMode {
+    use crate::core::app_config::UiMode;
+    let offset = isize::from(lr_core::branding::feature::EASY_MODE);
+    match index - offset {
+        -1 => UiMode::Beginner,
+        1 => UiMode::Advanced,
+        _ => UiMode::Normal,
+    }
+}
+
+unsafe fn fill_mode_combo(combo: HWND, mode: crate::core::app_config::UiMode) {
+    let _ = SendMessageW(combo, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
+    if lr_core::branding::feature::EASY_MODE {
+        add_combo_item(combo, &crate::tr!("小白模式（只保留一键重装）"));
+    }
+    add_combo_item(combo, &crate::tr!("正常模式（推荐）"));
+    add_combo_item(combo, &crate::tr!("高级模式（显示全部选项）"));
+    let _ = SendMessageW(combo, CB_SETCURSEL, WPARAM(mode_index(mode)), LPARAM(0));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AboutButtonLayout {
     columns: i32,
@@ -1542,6 +1679,289 @@ fn about_button_layout(width: i32, dpi: u32, widest_caption: i32) -> AboutButton
         columns,
         button_width: ((width - gap * (columns - 1)) / columns).max(0),
     }
+}
+
+/// Measured inputs of the About page's vertical flow, in physical pixels.
+#[derive(Clone, Copy, Debug)]
+struct AboutFlowInput<'a> {
+    available_height: i32,
+    width: i32,
+    dpi: u32,
+    language_row_height: i32,
+    check_rows: i32,
+    engine_row_height: i32,
+    threads_row_height: i32,
+    help_text_height: i32,
+    credits_text_height: i32,
+    button_caption_widths: &'a [i32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AboutButtonPlacement {
+    x: i32,
+    y: i32,
+    width: i32,
+}
+
+/// Vertical positions relative to the page rectangle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AboutFlowLayout {
+    version_y: i32,
+    description_y: i32,
+    description_height: i32,
+    language_y: i32,
+    check_y: i32,
+    check_step: i32,
+    engine_y: i32,
+    threads_y: i32,
+    help_y: i32,
+    help_height: i32,
+    credits_y: i32,
+    credits_height: i32,
+    buttons: Vec<AboutButtonPlacement>,
+    button_height: i32,
+    bottom: i32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AboutCompaction {
+    tight_spacing: bool,
+    single_button_row: bool,
+    show_help: bool,
+    show_description: bool,
+}
+
+/// The About page sits above the command bar whose left side shows the boot mode, TPM and
+/// Secure Boot status. Longer German and French captions wrapped the fourth button into a
+/// second row that covered that status. The original flow is kept whenever it fits; otherwise
+/// the least visible compaction that fits is used: one caption-sized button row, then tighter
+/// vertical spacing, and only as a last resort the optional settings hint and the one-line
+/// description are hidden.
+fn about_flow_layout(input: &AboutFlowInput<'_>) -> AboutFlowLayout {
+    const STEPS: [AboutCompaction; 6] = [
+        AboutCompaction {
+            tight_spacing: false,
+            single_button_row: false,
+            show_help: true,
+            show_description: true,
+        },
+        AboutCompaction {
+            tight_spacing: false,
+            single_button_row: true,
+            show_help: true,
+            show_description: true,
+        },
+        AboutCompaction {
+            tight_spacing: true,
+            single_button_row: false,
+            show_help: true,
+            show_description: true,
+        },
+        AboutCompaction {
+            tight_spacing: true,
+            single_button_row: true,
+            show_help: true,
+            show_description: true,
+        },
+        AboutCompaction {
+            tight_spacing: true,
+            single_button_row: true,
+            show_help: false,
+            show_description: true,
+        },
+        AboutCompaction {
+            tight_spacing: true,
+            single_button_row: true,
+            show_help: false,
+            show_description: false,
+        },
+    ];
+    let mut layout = about_flow_layout_with(input, STEPS[0]);
+    for step in &STEPS[1..] {
+        if layout.bottom <= input.available_height {
+            break;
+        }
+        layout = about_flow_layout_with(input, *step);
+    }
+    layout
+}
+
+fn about_flow_layout_with(
+    input: &AboutFlowInput<'_>,
+    compaction: AboutCompaction,
+) -> AboutFlowLayout {
+    // Same truncating scale as the page layout, so the uncompacted flow is unchanged.
+    let s = |value: i32| value * input.dpi as i32 / 96;
+    let width = input.width.max(0);
+    let tight = compaction.tight_spacing;
+    let gap = if tight { s(4) } else { s(8) };
+    let version_y = if tight { s(32) } else { s(36) };
+    let description_y = version_y + if tight { s(32) } else { s(38) };
+    let description_height = match (compaction.show_description, tight) {
+        (false, _) => 0,
+        (true, true) => s(24),
+        (true, false) => s(28),
+    };
+    let language_y = if compaction.show_description {
+        description_y + description_height + gap
+    } else {
+        description_y
+    };
+    let check_y = language_y + input.language_row_height + gap;
+    let check_step = s(26) + gap;
+    let engine_y = check_y + input.check_rows.max(0) * check_step;
+    // Hidden rows (the WIM engine and download-thread rows outside Advanced mode and the removed
+    // settings hint) take neither height nor a gap. Reserving them left an empty band of about
+    // 80 px at 100 % scale between the last setting and the copyright line.
+    let row_extent = |height: i32| if height > 0 { height + gap } else { 0 };
+    let threads_y = engine_y + row_extent(input.engine_row_height);
+    let help_y = threads_y + row_extent(input.threads_row_height);
+    let help_height = match (compaction.show_help && input.help_text_height > 0, tight) {
+        (false, _) => 0,
+        (true, true) => input.help_text_height,
+        (true, false) => input.help_text_height.max(s(48)),
+    };
+    let credits_y = help_y + row_extent(help_height);
+    let credits_height = if tight {
+        input.credits_text_height.max(0)
+    } else {
+        input.credits_text_height.max(s(44))
+    };
+    let buttons_y = credits_y + credits_height + gap;
+    let button_height = s(30);
+    let column_gap = s(8);
+    let single_row = if compaction.single_button_row {
+        about_single_button_row(width, column_gap, input.button_caption_widths, input.dpi)
+    } else {
+        None
+    };
+    let buttons: Vec<AboutButtonPlacement> = match single_row {
+        Some(row) => row
+            .into_iter()
+            .map(|(x, width)| AboutButtonPlacement {
+                x,
+                y: buttons_y,
+                width,
+            })
+            .collect(),
+        None => {
+            let widest = input
+                .button_caption_widths
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0);
+            let grid = about_button_layout(width, input.dpi, widest);
+            (0..input.button_caption_widths.len() as i32)
+                .map(|index| AboutButtonPlacement {
+                    x: (index % grid.columns) * (grid.button_width + column_gap),
+                    y: buttons_y + (index / grid.columns) * (button_height + gap),
+                    width: grid.button_width,
+                })
+                .collect()
+        }
+    };
+    let bottom = buttons
+        .iter()
+        .map(|button| button.y + button_height)
+        .max()
+        .unwrap_or(credits_y + credits_height);
+    AboutFlowLayout {
+        version_y,
+        description_y,
+        description_height,
+        language_y,
+        check_y,
+        check_step,
+        engine_y,
+        threads_y,
+        help_y,
+        help_height,
+        credits_y,
+        credits_height,
+        buttons,
+        button_height,
+        bottom,
+    }
+}
+
+/// Places every About button on one row when each keeps its caption plus a compact inner
+/// padding. Spare width is shared evenly so the row still spans the page.
+fn about_single_button_row(
+    width: i32,
+    gap: i32,
+    captions: &[i32],
+    dpi: u32,
+) -> Option<Vec<(i32, i32)>> {
+    let count = i32::try_from(captions.len()).ok()?;
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let padding = ((16_i64 * i64::from(dpi.max(1)) + 48) / 96) as i32;
+    let minimum = captions
+        .iter()
+        .map(|caption| (*caption).max(0) + padding)
+        .sum::<i32>()
+        + gap * (count - 1);
+    if minimum > width {
+        return None;
+    }
+    let spare = width - minimum;
+    let mut x = 0;
+    Some(
+        captions
+            .iter()
+            .enumerate()
+            .map(|(index, caption)| {
+                let index = index as i32;
+                let share = spare / count + i32::from(index < spare % count);
+                let button_width = (*caption).max(0) + padding + share;
+                let placement = (x, button_width);
+                x += button_width + gap;
+                placement
+            })
+            .collect(),
+    )
+}
+
+/// Closed ComboBox width that shows the longest item without a trailing empty field: the measured
+/// caption, the closed-field painter's 6 px text inset, a short gap before the arrow and the arrow
+/// button itself. Never wider than the space beside the label column.
+fn combo_width_for_widest_item(widest_item: i32, available: i32, dpi: u32) -> i32 {
+    let s = |value: i32| ((i64::from(value) * i64::from(dpi.max(1)) + 48) / 96) as i32;
+    (widest_item.max(0) + s(6) + s(14) + s(20) + s(2))
+        .max(s(64))
+        .min(available.max(0))
+}
+
+unsafe fn fitted_combo_width(combo: HWND, font: HFONT, dpi: u32, available: i32) -> i32 {
+    const CB_GETCOUNT_MESSAGE: u32 = 0x0146;
+    const CB_GETLBTEXT_MESSAGE: u32 = 0x0148;
+    const CB_GETLBTEXTLEN_MESSAGE: u32 = 0x0149;
+    let count = SendMessageW(combo, CB_GETCOUNT_MESSAGE, WPARAM(0), LPARAM(0))
+        .0
+        .max(0) as usize;
+    let mut widest = 0;
+    for index in 0..count {
+        let length = SendMessageW(combo, CB_GETLBTEXTLEN_MESSAGE, WPARAM(index), LPARAM(0)).0;
+        if length <= 0 {
+            continue;
+        }
+        let mut buffer = vec![0u16; length as usize + 1];
+        let copied = SendMessageW(
+            combo,
+            CB_GETLBTEXT_MESSAGE,
+            WPARAM(index),
+            LPARAM(buffer.as_mut_ptr() as isize),
+        )
+        .0;
+        if copied <= 0 {
+            continue;
+        }
+        let text = String::from_utf16_lossy(&buffer[..copied as usize]);
+        widest = widest.max(measure_text(combo, font, &text, None).width);
+    }
+    combo_width_for_widest_item(widest, available, dpi)
 }
 
 unsafe fn set_text(hwnd: HWND, value: &str) {
@@ -1608,6 +2028,130 @@ mod tests {
         let narrow = about_button_layout(180, 192, 0);
         assert_eq!(narrow.columns, 1);
         assert_eq!(narrow.button_width, 180);
+    }
+
+    fn about_flow_fixture(available_height: i32, captions: &[i32]) -> AboutFlowInput<'_> {
+        // Geometry measured from the 150 % German report: 940 px content width and 634 px
+        // between the page header and the command bar.
+        AboutFlowInput {
+            available_height,
+            width: 940,
+            dpi: 144,
+            language_row_height: 35,
+            check_rows: 2,
+            engine_row_height: 35,
+            threads_row_height: 35,
+            help_text_height: 74,
+            credits_text_height: 74,
+            button_caption_widths: captions,
+        }
+    }
+
+    #[test]
+    fn about_flow_keeps_the_original_geometry_whenever_it_fits() {
+        let captions = [120, 110, 130, 140];
+        let layout = about_flow_layout(&about_flow_fixture(2_000, &captions));
+        let s = |value: i32| value * 144 / 96;
+        assert_eq!(layout.version_y, s(36));
+        assert_eq!(layout.description_y, s(36) + s(38));
+        assert_eq!(layout.description_height, s(28));
+        assert_eq!(layout.language_y, layout.description_y + s(28) + s(8));
+        assert_eq!(layout.check_step, s(26) + s(8));
+        assert_eq!(layout.help_height, 74);
+        let grid = about_button_layout(940, 144, 140);
+        assert!(layout
+            .buttons
+            .iter()
+            .all(|button| button.width == grid.button_width));
+        assert_eq!(
+            layout.buttons[0].y,
+            layout.credits_y + layout.credits_height + s(8)
+        );
+    }
+
+    #[test]
+    fn german_about_buttons_move_into_one_row_instead_of_the_status_bar() {
+        let captions = [153, 203, 194, 230];
+        let input = about_flow_fixture(634, &captions);
+        let original = about_flow_layout_with(
+            &input,
+            AboutCompaction {
+                tight_spacing: false,
+                single_button_row: false,
+                show_help: true,
+                show_description: true,
+            },
+        );
+        assert!(original.bottom > 634, "fixture must reproduce the overlap");
+
+        let layout = about_flow_layout(&input);
+        assert!(
+            layout.bottom <= 634,
+            "bottom {} overlaps the command bar",
+            layout.bottom
+        );
+        assert!(layout
+            .buttons
+            .iter()
+            .all(|button| button.y == layout.buttons[0].y));
+        assert_eq!(layout.help_height, 74);
+        let last = layout.buttons.last().expect("four About buttons");
+        assert_eq!(last.x + last.width, 940);
+        for (button, caption) in layout.buttons.iter().zip(captions) {
+            assert!(button.width >= caption + 24);
+        }
+        for pair in layout.buttons.windows(2) {
+            assert!(pair[0].x + pair[0].width < pair[1].x);
+        }
+    }
+
+    #[test]
+    fn long_french_captions_tighten_spacing_before_hiding_anything() {
+        let captions = [211, 176, 176, 284];
+        let layout = about_flow_layout(&about_flow_fixture(634, &captions));
+        assert!(layout.bottom <= 634, "bottom {}", layout.bottom);
+        assert!(layout.help_height > 0);
+        assert!(layout.description_height > 0);
+    }
+
+    #[test]
+    fn only_a_very_short_page_hides_the_optional_settings_hint() {
+        let captions = [211, 176, 176, 284];
+        let layout = about_flow_layout(&about_flow_fixture(540, &captions));
+        assert_eq!(layout.help_height, 0);
+        assert!(layout.description_height > 0);
+        assert!(layout.bottom <= 540, "bottom {}", layout.bottom);
+    }
+
+    #[test]
+    fn copyright_follows_the_last_visible_setting_when_optional_rows_are_hidden() {
+        let input = AboutFlowInput {
+            available_height: 2_000,
+            width: 900,
+            dpi: 96,
+            language_row_height: 54,
+            check_rows: 1,
+            engine_row_height: 0,
+            threads_row_height: 0,
+            help_text_height: 0,
+            credits_text_height: 20,
+            button_caption_widths: &[],
+        };
+        let layout = about_flow_layout(&input);
+        assert_eq!(layout.help_height, 0);
+        assert_eq!(layout.credits_y, layout.check_y + layout.check_step);
+    }
+
+    #[test]
+    fn drop_down_width_follows_the_longest_item_and_the_available_space() {
+        // 56 px caption + 6 inset + 14 gap + 20 arrow + 2 frame.
+        assert_eq!(combo_width_for_widest_item(56, 600, 96), 98);
+        assert_eq!(
+            combo_width_for_widest_item(56, 600, 192),
+            56 + 12 + 28 + 40 + 4
+        );
+        assert_eq!(combo_width_for_widest_item(400, 300, 96), 300);
+        assert_eq!(combo_width_for_widest_item(8, 600, 96), 64);
     }
 
     #[test]

@@ -1296,9 +1296,9 @@ fn launch_progress(
 
 fn progress_title(workflow: WorkflowKind) -> String {
     match workflow {
-        WorkflowKind::Install => crate::tr!("RZhuangJi PE 安装助手"),
-        WorkflowKind::Backup => crate::tr!("RZhuangJi PE 备份助手"),
-        WorkflowKind::Expand => crate::tr!("RZhuangJi PE 扩容助手"),
+        WorkflowKind::Install => crate::tr!("R装机 PE 安装助手"),
+        WorkflowKind::Backup => crate::tr!("R装机 PE 备份助手"),
+        WorkflowKind::Expand => crate::tr!("R装机 PE 扩容助手"),
         WorkflowKind::Missing => crate::tr!("R装机 PE"),
     }
 }

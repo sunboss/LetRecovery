@@ -22,6 +22,12 @@ fn select(production: &'static str, dev: &'static str) -> &'static str {
     }
 }
 
+/// Unix timestamp of this build (`SOURCE_DATE_EPOCH` in the release pipeline). The incremental
+/// updater offers a release only when its manifest `build_epoch` is newer than this value.
+pub fn build_epoch() -> u64 {
+    env!("BUILD_EPOCH").parse().unwrap_or(0)
+}
+
 pub fn window_title() -> String {
     crate::tr!(select(PRODUCTION_WINDOW_TITLE, DEV_WINDOW_TITLE))
 }
@@ -39,6 +45,9 @@ pub fn description() -> String {
 }
 
 pub fn display_version() -> String {
+    if let Some(version) = lr_core::branding::VERSION {
+        return version.to_owned();
+    }
     if crate::utils::i18n::is_dprk_easter_egg_language(&crate::utils::i18n::current_language()) {
         crate::tr!(env!("BUILD_VERSION"))
     } else if DEV {
@@ -48,9 +57,33 @@ pub fn display_version() -> String {
     }
 }
 
+/// About-page credit line: the build's copyright plus the licence notice of customised builds.
+pub fn credits() -> String {
+    use lr_core::branding::{Edition, COPYRIGHT, EDITION};
+    let base = if lr_core::branding::is_customized() {
+        COPYRIGHT.to_owned()
+    } else {
+        crate::tr!("© 2026-present Cloud-PE Dev. (NORMAL-EX & hwyyds)")
+    };
+    match EDITION {
+        Edition::Nonprofit => format!("{base}\r\n{}", crate::tr!("由 LetRecovery Team 友情定制")),
+        Edition::Personal => format!(
+            "{base}\r\n{}",
+            crate::tr!("仅供个人使用，严禁用于任何商业用途")
+        ),
+        Edition::Official | Edition::Commercial => base,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_epoch_is_the_build_timestamp() {
+        // 2020-09-13; any real build of this source is newer.
+        assert!(build_epoch() > 1_600_000_000);
+    }
 
     #[test]
     fn dev_marker_matches_the_cargo_feature() {

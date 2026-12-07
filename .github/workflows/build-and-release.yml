@@ -370,7 +370,7 @@ jobs:
           Copy-Item -Force $peExe $dst
           Write-Host "Replaced: $dst"
           $capabilityPath = Join-Path $mount "Program Files\RZhuangJiPE\handoff-capabilities.txt"
-          $capabilityText = "source-image-verified-v1`r`nscattered-staging-v1`r`npe-network-v1`r`n"
+          $capabilityText = "source-image-verified-v1`r`nscattered-staging-v1`r`npe-network-v1`r`ninstall-report-v1`r`n"
           [IO.File]::WriteAllBytes($capabilityPath, [Text.Encoding]::ASCII.GetBytes($capabilityText))
           if ([IO.File]::ReadAllText($capabilityPath, [Text.Encoding]::ASCII) -ne $capabilityText) {
             throw "PE handoff capability marker readback mismatch"
@@ -599,7 +599,7 @@ jobs:
               throw "Final WIM Microsoft Offline Registry runtime does not match its release lock"
             }
             $capabilities = Join-Path $mount "Program Files\RZhuangJiPE\handoff-capabilities.txt"
-            $expectedCapabilities = "source-image-verified-v1`r`nscattered-staging-v1`r`npe-network-v1`r`n"
+            $expectedCapabilities = "source-image-verified-v1`r`nscattered-staging-v1`r`npe-network-v1`r`ninstall-report-v1`r`n"
             if ([IO.File]::ReadAllText($capabilities, [Text.Encoding]::ASCII) -ne $expectedCapabilities) {
               throw "Final WIM handoff capability marker mismatch"
             }
@@ -667,18 +667,19 @@ jobs:
           echo "--- updated config.json ---"
           cat pkg/config.json
 
-      - name: Upload PE WIM to 21Vianet OneDrive with rclone
+      - name: Upload PE WIM to Cloudflare R2
         # Production releases always publish the new PE image. Test branches below
         # are prereleases and must never replace the public PE image or metadata.
+        # upload-to-r2.ps1 stages the file under a temporary name and only then swaps
+        # LetRecovery/LetRecovery_PE.wim server-side: downloads get the previous image
+        # until the new one is complete, and the previous image is deleted afterwards.
         if: ${{ (inputs.branch || github.ref_name) == 'main' }}
         shell: pwsh
         env:
-          ONEDRIVE_CLIENT_ID: ${{ secrets.ONEDRIVE_CLIENT_ID }}
-          ONEDRIVE_CLIENT_SECRET: ${{ secrets.ONEDRIVE_CLIENT_SECRET }}
-          ONEDRIVE_TENANT_ID: ${{ secrets.ONEDRIVE_TENANT_ID }}
-          ONEDRIVE_USER_EMAIL: ${{ secrets.ONEDRIVE_USER_EMAIL }}
-          ONEDRIVE_REMOTE_ROOT: ${{ secrets.ONEDRIVE_REMOTE_ROOT }}
-          ONEDRIVE_REMOTE_PATH: ${{ secrets.ONEDRIVE_REMOTE_PATH }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           $ErrorActionPreference = "Stop"
 
@@ -786,7 +787,8 @@ jobs:
           UPDATE_API_SECRET: ${{ secrets.UPDATE_API_SECRET }}
           DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
           LETRECOVERY_UPDATE_API: ${{ secrets.LETRECOVERY_UPDATE_API }}
-          LETRECOVERY_PE_URL: ${{ secrets.LETRECOVERY_PE_URL }}
+          # Public R2 URL of the image published by the previous step.
+          LETRECOVERY_PE_URL: https://r2.cloud-pe.cn/LetRecovery/LetRecovery_PE.wim
           LETRECOVERY_PE_NAME: LetRecovery PE
           LETRECOVERY_PE_FILENAME: LetRecovery_PE.wim
         run: |
@@ -1036,23 +1038,54 @@ jobs:
               Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
           }
 
-      - name: Determine tag
-        id: tag
+      - name: Upload LetRecovery.7z and installer to Cloudflare R2
+        # Same rule as the PE image: only main replaces the public downloads that the
+        # website links to. Both files are fully uploaded and verified before either
+        # public object is swapped, so downloads keep getting the previous release
+        # until the new files are complete; the previous files are deleted afterwards.
+        if: ${{ (inputs.branch || github.ref_name) == 'main' }}
         shell: pwsh
         env:
-          REQUESTED_TAG: ${{ inputs.tag }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = $env:REQUESTED_TAG.Trim()
-          if ([string]::IsNullOrWhiteSpace($tag)) {
-            $tag = (Get-Date).ToUniversalTime().ToString('yyyy.M.d')
-          }
-          & git check-ref-format "refs/tags/$tag"
-          if ($LASTEXITCODE -ne 0) {
-            throw "Invalid Release tag: $tag"
-          }
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Tag: $tag"
+          & .\.github\scripts\upload-to-r2.ps1 `
+            -Prefix "LetRecovery" `
+            -Path ".\LetRecovery.7z", ".\installer\output\LetRecovery-Setup-x64.exe" `
+            -PublicBaseUrl "https://r2.cloud-pe.cn"
+
+      - name: Publish incremental update objects to Cloudflare R2
+        # Content-addressed and immutable: existing objects are skipped, nothing is overwritten
+        # or deleted. Must finish before the manifest below becomes visible to clients.
+        if: ${{ (inputs.branch || github.ref_name) == 'main' }}
+        shell: pwsh
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          & .\.github\scripts\publish-update-objects.ps1 `
+            -ObjectsDirectory $env:UPDATE_OBJECTS_DIR `
+            -Prefix "LetRecovery/update/objects" `
+            -PublicBaseUrl "https://r2.cloud-pe.cn"
+
+      - name: Publish incremental update manifest
+        if: ${{ (inputs.branch || github.ref_name) == 'main' }}
+        shell: pwsh
+        env:
+          UPDATE_API_SECRET: ${{ secrets.UPDATE_API_SECRET }}
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+          LETRECOVERY_UPDATE_API: ${{ secrets.LETRECOVERY_UPDATE_API }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          & .\.github\scripts\publish-update-manifest.ps1 `
+            -ManifestPath ".\pkg\bin\release-manifest.json" `
+            -Version "${{ steps.tag.outputs.version }}"
 
       - name: Create Release
         shell: bash
@@ -1072,6 +1105,11 @@ jobs:
               printf '%s\n\n' "此 release 由非 main 分支（${BR}）构建，仅供测试，可能不稳定。"
             fi
             printf '%s\n' "Automated build from branch ${BR} (commit ${SHA})."
+            NOTES="$(cygpath -u "$RUNNER_TEMP")/changelog-notes.md"
+            if [ -s "$NOTES" ]; then
+              printf '\n'
+              cat "$NOTES"
+            fi
           } > release_notes.md
           gh release delete "$TAG" --repo "${{ github.repository }}" --yes --cleanup-tag || true
           gh release create "$TAG" \
