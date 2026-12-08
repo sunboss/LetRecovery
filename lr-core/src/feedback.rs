@@ -141,7 +141,9 @@ pub fn build_report(log: &str, client_version: &str, stage: &str) -> Option<Feed
     let start = lines
         .iter()
         .rposition(|line| {
-            line.contains("RZhuangJi 启动中") || line.contains("LetRecovery 启动中") || line.contains("[诊断环境] 软件版本")
+            line.contains("RZhuangJi 启动中")
+                || line.contains("LetRecovery 启动中")
+                || line.contains("[诊断环境] 软件版本")
         })
         .unwrap_or(0);
     let session = &lines[start..];

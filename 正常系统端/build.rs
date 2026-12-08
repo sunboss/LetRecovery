@@ -100,10 +100,7 @@ fn main() {
 
         // 设置程序信息
         // 定制版（LetRecovery 定制服务）通过 LR_BRAND_* 环境变量改写文件属性；官方构建不设置。
-        res.set(
-            "ProductName",
-            &brand("LR_BRAND_PRODUCT_NAME", "RZhuangJi"),
-        );
+        res.set("ProductName", &brand("LR_BRAND_PRODUCT_NAME", "RZhuangJi"));
         res.set(
             "FileDescription",
             &brand("LR_BRAND_FILE_DESCRIPTION", "Windows系统一键重装工具"),

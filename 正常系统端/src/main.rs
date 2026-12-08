@@ -1195,11 +1195,8 @@ fn branding_startup_gate() -> bool {
 fn show_error_message(message: &str) {
     // 与程序其它窗口一样跟随系统深浅色；对话框创建失败时才退回系统消息框。
     #[cfg(windows)]
-    if native_ui::welcome::show_startup_message(
-        "R装机",
-        &crate::tr!("R装机 无法启动"),
-        message,
-    ) {
+    if native_ui::welcome::show_startup_message("R装机", &crate::tr!("R装机 无法启动"), message)
+    {
         return;
     }
     #[cfg(windows)]

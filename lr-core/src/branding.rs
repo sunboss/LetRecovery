@@ -76,14 +76,8 @@ pub const CATALOG_URL: &str = text(
     option_env!("LR_BRAND_CATALOG_URL"),
     "https://zhuangji.1234r.com/v4.json",
 );
-pub const FEEDBACK_URL: &str = text(
-    option_env!("LR_BRAND_FEEDBACK_URL"),
-    "",
-);
-pub const INSTALL_STATS_URL: &str = text(
-    option_env!("LR_BRAND_INSTALL_STATS_URL"),
-    "",
-);
+pub const FEEDBACK_URL: &str = text(option_env!("LR_BRAND_FEEDBACK_URL"), "");
+pub const INSTALL_STATS_URL: &str = text(option_env!("LR_BRAND_INSTALL_STATS_URL"), "");
 /// Incremental self-update manifest, written only by the authenticated release callback.
 pub const UPDATE_MANIFEST_URL: &str = text(
     option_env!("LR_BRAND_UPDATE_MANIFEST_URL"),
