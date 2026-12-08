@@ -61,6 +61,39 @@ jobs:
           cargo test -p letrecovery-pe --locked --features non-elevated-tests
           cargo test -p RZhuangJi --locked --features non-elevated-tests
 
+      # 合并上游 2026.11.14 时丢失的步骤（上游已把它前移并增加 version 输出）：
+      # Create Release 与增量更新 manifest 都依赖 steps.tag.outputs.*，缺了它 TAG 为空、发版必失败。
+      - name: Determine tag
+        id: tag
+        shell: pwsh
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:REQUESTED_TAG.Trim()
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            # Same UTC date as the BUILD_VERSION that build.rs derives from SOURCE_DATE_EPOCH,
+            # so the tag, both executables and the update manifest always agree.
+            $epoch = [int64]$env:SOURCE_DATE_EPOCH
+            $tag = [DateTimeOffset]::FromUnixTimeSeconds($epoch).UtcDateTime.ToString(
+              'yyyy.M.d', [Globalization.CultureInfo]::InvariantCulture)
+          }
+          & git check-ref-format "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Invalid Release tag: $tag"
+          }
+          $version = if ($tag.StartsWith("v", [StringComparison]::OrdinalIgnoreCase)) {
+            "v" + $tag.Substring(1)
+          } else {
+            "v" + $tag
+          }
+          if ($version -cnotmatch '^v[0-9A-Za-z][0-9A-Za-z.-]{0,62}$') {
+            throw "Release tag cannot be used as an update version: $tag"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Tag: $tag (update version $version, build epoch $env:SOURCE_DATE_EPOCH)"
+
       - name: Build and verify system-side exe (RZhuangJi.exe)
         shell: pwsh
         run: |
